@@ -3,6 +3,7 @@ package picodata
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"testing"
 
 	tpm "git.picodata.io/core/drivers/picodata-go/topology"
@@ -95,6 +96,11 @@ func (s testSnapshot) Replicaset(id string) (tpm.ReplicasetInfo, bool) {
 func (s testSnapshot) BucketCount(tier string) (uint64, bool) {
 	count, ok := s.BucketCounts[tier]
 	return count, ok
+}
+
+func (s testSnapshot) BucketRanges(tier string) ([]tpm.BucketRange, bool) {
+	ranges, ok := s.ClusterTopology.BucketRanges[tier]
+	return slices.Clone(ranges), ok
 }
 
 // snapshot builds a read-only cluster view for pool tests.

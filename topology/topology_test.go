@@ -532,6 +532,13 @@ func testMetadataCluster() *topology.ClusterTopology {
 		"default": 3000,
 		"other":   3000,
 	}
+	report.BucketRanges = map[string][]topology.BucketRange{
+		"default": {
+			{Start: 1, End: 1000, ReplicasetID: "rs-1"},
+			{Start: 1001, End: 3000, ReplicasetID: "rs-1"},
+		},
+		"other": {{Start: 1, End: 3000, ReplicasetID: "rs-2"}},
+	}
 	return report
 }
 
@@ -566,6 +573,24 @@ func TestTopologyManager_MetadataUpdates(t *testing.T) {
 		{"BucketCountChanges", func(report *topology.ClusterTopology) {
 			report.BucketCounts["default"] = 4000
 		}},
+		{"BucketOwnerChanges", func(report *topology.ClusterTopology) {
+			report.BucketRanges["default"][0].ReplicasetID = "rs-2"
+		}},
+		{"BucketStartChanges", func(report *topology.ClusterTopology) {
+			report.BucketRanges["default"][0].Start++
+		}},
+		{"BucketEndChanges", func(report *topology.ClusterTopology) {
+			report.BucketRanges["default"][0].End--
+		}},
+		{"BucketRangeDisappears", func(report *topology.ClusterTopology) {
+			report.BucketRanges["default"] = report.BucketRanges["default"][:1]
+		}},
+		{"BucketTierDisappears", func(report *topology.ClusterTopology) {
+			delete(report.BucketRanges, "other")
+		}},
+		{"BucketMapBecomesUnavailable", func(report *topology.ClusterTopology) {
+			report.BucketRanges = nil
+		}},
 		{"TierAppears", func(report *topology.ClusterTopology) {
 			report.BucketCounts["new"] = 4000
 		}},
@@ -590,7 +615,7 @@ func TestTopologyManager_MetadataUpdates(t *testing.T) {
 
 			listener := newMockListener()
 			manager.AddListener(listener)
-			awaitTopology(t, ctx, listener)
+			assert.Equal(t, initial, awaitTopology(t, ctx, listener))
 
 			next := initial.Clone()
 			next.Version = 2
@@ -623,11 +648,11 @@ func TestTopologyManager_UnchangedMetadata(t *testing.T) {
 	source.updates <- unchanged
 	stale := initial.Clone()
 	stale.Version = 1
-	stale.Replicasets["rs-1"] = topology.ReplicasetInfo{ID: "rs-1", Tier: "default"}
+	stale.BucketRanges["default"][0].ReplicasetID = "stale-owner"
 	source.updates <- stale
 	next := initial.Clone()
 	next.Version = 3
-	next.BucketCounts["default"]++
+	next.BucketRanges["default"][0].ReplicasetID = "rs-2"
 	source.updates <- next
 
 	assert.Equal(t, next, awaitVersion(t, ctx, listener, 3))
@@ -680,9 +705,8 @@ func TestTopologyManager_Lifecycle(t *testing.T) {
 	})
 
 	t.Run("CloseWaitsForInFlightListener", func(t *testing.T) {
-		source := newControlledSource(testCluster(1,
-			testNode("node-1", "default", topology.StateOnline),
-		))
+		initial := testMetadataCluster()
+		source := newControlledSource(initial)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		manager, err := topology.NewTopologyManager(ctx, source)
@@ -698,9 +722,10 @@ func TestTopologyManager_Lifecycle(t *testing.T) {
 				close(finished)
 			}
 		}))
-		source.updates <- testCluster(2,
-			testNode("node-1", "default", topology.StateOffline),
-		)
+		next := initial.Clone()
+		next.Version = 2
+		next.BucketRanges["default"][0].ReplicasetID = "rs-2"
+		source.updates <- next
 		select {
 		case <-entered:
 		case <-ctx.Done():
@@ -846,5 +871,6 @@ func TestTopologyManager_FullTopology(t *testing.T) {
 		require.Len(t, received.Nodes, 1)
 		assert.Nil(t, received.Replicasets)
 		assert.Nil(t, received.BucketCounts)
+		assert.Nil(t, received.BucketRanges)
 	})
 }

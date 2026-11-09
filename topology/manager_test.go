@@ -26,6 +26,10 @@ func TestTopologyManager_SnapshotIsDetachedFromTheSource(t *testing.T) {
 				"rs-2": {ID: "rs-2", Tier: "other", CurrentMasterID: "node-2"},
 			},
 			BucketCounts: map[string]uint64{"default": 3000 + version, "other": 3000},
+			BucketRanges: map[string][]BucketRange{
+				"default": {{Start: 1, End: 3000 + version, ReplicasetID: "rs-1"}},
+				"other":   {{Start: 1, End: 3000, ReplicasetID: "rs-2"}},
+			},
 		}
 	}
 
@@ -49,6 +53,8 @@ func TestTopologyManager_SnapshotIsDetachedFromTheSource(t *testing.T) {
 		delete(incoming.Replicasets, "rs-2")
 		incoming.BucketCounts["default"] = 0
 		delete(incoming.BucketCounts, "other")
+		incoming.BucketRanges["default"][0].ReplicasetID = "changed"
+		delete(incoming.BucketRanges, "other")
 
 		assert.Equal(t, expected, manager.current.Load().topology)
 	}
@@ -65,12 +71,18 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 			"rs-1": {ID: "rs-1", Tier: "default", CurrentMasterID: "node-1"},
 		},
 		BucketCounts: map[string]uint64{"default": 3000},
+		BucketRanges: map[string][]BucketRange{
+			"default": {{Start: 1, End: 3000, ReplicasetID: "rs-1"}},
+		},
 	}
 	expected := &ClusterTopology{
 		Version:      report.Version,
 		Nodes:        maps.Clone(report.Nodes),
 		Replicasets:  maps.Clone(report.Replicasets),
 		BucketCounts: maps.Clone(report.BucketCounts),
+		BucketRanges: map[string][]BucketRange{
+			"default": {{Start: 1, End: 3000, ReplicasetID: "rs-1"}},
+		},
 	}
 	manager := &Manager{logger: slog.New(slog.DiscardHandler)}
 	manager.store(report)
@@ -103,6 +115,13 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	count, ok := first.BucketCount("default")
 	assert.True(t, ok)
 	assert.Equal(t, uint64(3000), count)
+	ranges, ok := first.BucketRanges("default")
+	require.True(t, ok)
+	require.Equal(t, report.BucketRanges["default"], ranges)
+	ranges[0].ReplicasetID = "changed"
+	ranges, ok = first.BucketRanges("default")
+	assert.True(t, ok)
+	assert.Equal(t, report.BucketRanges["default"], ranges)
 
 	_, ok = first.Node("missing")
 	assert.False(t, ok)
@@ -110,6 +129,9 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = first.BucketCount("missing")
 	assert.False(t, ok)
+	ranges, ok = first.BucketRanges("missing")
+	assert.False(t, ok)
+	assert.Nil(t, ranges)
 
 	// A consumer explicitly requests its own mutable copy.
 	editable := first.Clone()
@@ -117,6 +139,8 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	delete(editable.Nodes, "node-1")
 	delete(editable.Replicasets, "rs-1")
 	editable.BucketCounts["default"] = 0
+	editable.BucketRanges["default"][0].End = 1
+	editable.BucketRanges["other"] = []BucketRange{}
 	assert.Equal(t, expected, first.Clone())
 	assert.Equal(t, expected, manager.current.Load().topology)
 
@@ -130,6 +154,7 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	replicaset.CurrentMasterID = node.ID
 	next.Replicasets[replicaset.ID] = replicaset
 	next.BucketCounts["default"] = 4000
+	next.BucketRanges["default"][0].End = 4000
 	manager.applyAndNotify(next)
 
 	require.Len(t, received[0], 2)
@@ -138,4 +163,46 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	assert.NotSame(t, first, received[0][1])
 	assert.Equal(t, next, received[0][1].Clone())
 	assert.Equal(t, expected, first.Clone(), "an update must not change a previously published snapshot")
+}
+
+func TestTopologyManager_BucketRangeAvailability(t *testing.T) {
+	report := &ClusterTopology{
+		Nodes:        map[string]NodeInfo{"node-1": {ID: "node-1", State: StateOnline}},
+		BucketCounts: map[string]uint64{"empty": 0},
+	}
+	manager := &Manager{logger: slog.New(slog.DiscardHandler)}
+	manager.store(report)
+	var received []Snapshot
+	manager.AddListener(listenerFunc(func(snapshot Snapshot) {
+		received = append(received, snapshot)
+	}))
+
+	states := []map[string][]BucketRange{
+		nil,
+		{},
+		{"empty": {}},
+		{},
+		nil,
+	}
+	for i, ranges := range states {
+		report.Version = uint64(i + 1)
+		report.BucketRanges = ranges
+		manager.applyAndNotify(report)
+		require.Len(t, received, i+1)
+		snapshot := received[i]
+		assert.Equal(t, ranges, snapshot.Clone().BucketRanges)
+		got, ok := snapshot.BucketRanges("empty")
+		want, present := ranges["empty"]
+		assert.Equal(t, present, ok)
+		assert.Equal(t, want, got)
+		missing, ok := snapshot.BucketRanges("missing")
+		assert.False(t, ok)
+		assert.Nil(t, missing)
+
+		manager.applyAndNotify(report.Clone())
+		assert.Len(t, received, i+1, "identical bucket maps must not notify")
+	}
+	for i, snapshot := range received {
+		assert.Equal(t, states[i], snapshot.Clone().BucketRanges)
+	}
 }

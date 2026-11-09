@@ -3,6 +3,7 @@ package topology
 import (
 	"context"
 	"maps"
+	"slices"
 )
 
 // Instance states.
@@ -35,9 +36,19 @@ type ReplicasetInfo struct {
 	CurrentMasterID string
 }
 
+// BucketRange maps inclusive bucket IDs from Start through End to their current owner.
+type BucketRange struct {
+	Start        uint64
+	End          uint64
+	ReplicasetID string
+}
+
 // ClusterTopology is a mutable report of the cluster state at a specific version.
 // Nodes and Replicasets are keyed by ID (UUIDs for the dynamic source).
 // BucketCounts maps tier names to their configured bucket counts.
+// BucketRanges maps tier names to ranges sorted by Start. Sources provide the order;
+// maps may be incomplete. A nil map means unavailable metadata, a missing tier
+// means no data for that tier, and a present empty list represents no owned buckets.
 // Each report replaces the previous topology, including its metadata.
 // Replicasets and BucketCounts may be nil when a source does not provide that metadata.
 // CurrentMasterID may refer to a node absent from Nodes.
@@ -47,6 +58,7 @@ type ClusterTopology struct {
 	Nodes        map[string]NodeInfo
 	Replicasets  map[string]ReplicasetInfo
 	BucketCounts map[string]uint64
+	BucketRanges map[string][]BucketRange
 }
 
 // Clone returns a detached copy of the topology and its maps.
@@ -54,11 +66,16 @@ func (c *ClusterTopology) Clone() *ClusterTopology {
 	if c == nil {
 		return nil
 	}
+	ranges := maps.Clone(c.BucketRanges)
+	for tier, buckets := range ranges {
+		ranges[tier] = slices.Clone(buckets)
+	}
 	return &ClusterTopology{
 		Version:      c.Version,
 		Nodes:        maps.Clone(c.Nodes),
 		Replicasets:  maps.Clone(c.Replicasets),
 		BucketCounts: maps.Clone(c.BucketCounts),
+		BucketRanges: ranges,
 	}
 }
 
@@ -84,6 +101,9 @@ type Snapshot interface {
 	Nodes() []NodeInfo
 	Replicaset(id string) (ReplicasetInfo, bool)
 	BucketCount(tier string) (uint64, bool)
+	// BucketRanges returns a detached slice and whether the tier is present.
+	// Clone preserves whether the whole bucket map is unavailable (nil).
+	BucketRanges(tier string) ([]BucketRange, bool)
 	OnlineCount() int
 	Clone() *ClusterTopology
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -168,7 +169,9 @@ func (tpm *Manager) applyAndNotify(topology *ClusterTopology) {
 func equalTopology(a, b *ClusterTopology) bool {
 	return maps.Equal(a.Nodes, b.Nodes) &&
 		maps.Equal(a.Replicasets, b.Replicasets) &&
-		maps.Equal(a.BucketCounts, b.BucketCounts)
+		maps.Equal(a.BucketCounts, b.BucketCounts) &&
+		(a.BucketRanges == nil) == (b.BucketRanges == nil) &&
+		maps.EqualFunc(a.BucketRanges, b.BucketRanges, slices.Equal[[]BucketRange])
 }
 
 // store publishes the given cluster state as an immutable
