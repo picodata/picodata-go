@@ -200,7 +200,10 @@ func (p *Client) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, 
 	if conn == nil {
 		return nil, ErrNoConnections
 	}
-	return conn.Query(ctx, sql, args...)
+	rows, err := conn.Query(ctx, sql, args...)
+	p.router.onQueryError(sql, err)
+
+	return rows, err
 }
 
 // QueryRow acquires a connection and executes a query that is expected
@@ -263,7 +266,10 @@ func (p *Client) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comm
 	if conn == nil {
 		return pgconn.CommandTag{}, ErrNoConnections
 	}
-	return conn.Exec(ctx, sql, args...)
+	tag, err := conn.Exec(ctx, sql, args...)
+	p.router.onQueryError(sql, err)
+
+	return tag, err
 }
 
 // Close stops tracking the cluster and closes every pool, after which queries

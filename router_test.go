@@ -1,17 +1,109 @@
 package picodata
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
 
 	tpm "git.picodata.io/core/drivers/picodata-go/topology"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRouterConfigureMetadataNotices(t *testing.T) {
+	for _, source := range []string{"Config", "BeforeConnect"} {
+		t.Run(source, func(t *testing.T) {
+			config := newMockConfig("127.0.0.1", 5432)
+			conn := &pgconn.PgConn{}
+			var notices []*pgconn.Notice
+			handler := func(gotConn *pgconn.PgConn, notice *pgconn.Notice) {
+				assert.Same(t, conn, gotConn)
+				notices = append(notices, notice)
+			}
+			if source == "Config" {
+				config.ConnConfig.OnNotice = handler
+			}
+			var beforeCalls int
+			config.BeforeConnect = func(_ context.Context, cfg *pgx.ConnConfig) error {
+				beforeCalls++
+				cfg.RuntimeParams["application_name"] = "metadata-test"
+				if source == "BeforeConnect" {
+					cfg.OnNotice = handler
+				}
+				return nil
+			}
+			pm := newPoolManager(config, 1)
+			t.Cleanup(pm.close)
+			r := newRouter(pm)
+			configured := pm.getConfig()
+			require.NoError(t, configured.BeforeConnect(context.Background(), configured.ConnConfig))
+			assert.Equal(t, 1, beforeCalls)
+			assert.Equal(t, "metadata-test", configured.ConnConfig.RuntimeParams["application_name"])
+			assert.Equal(t, "true", configured.ConnConfig.RuntimeParams["pico_query_metadata"])
+			assert.Equal(t, "true", configured.ConnConfig.RuntimeParams["pico_stmt_invalidation"])
+			assert.NotContains(t, config.ConnConfig.RuntimeParams, "pico_query_metadata")
+
+			require.NotNil(t, configured.ConnConfig.OnNotice)
+			for i, notice := range []*pgconn.Notice{
+				{Message: `{"query":"INSERT INTO accounts VALUES ($1)","tier":"default","dk_meta":[[1,20]]}`},
+				{Message: `relation "accounts" already exists, skipping`},
+			} {
+				configured.ConnConfig.OnNotice(conn, notice)
+				require.Len(t, notices, i+1)
+				assert.Same(t, notice, notices[i])
+			}
+			_, ok := r.metadata.Get("INSERT INTO accounts VALUES ($1)")
+			assert.True(t, ok)
+		})
+	}
+
+	t.Run("BeforeConnectError", func(t *testing.T) {
+		config := newMockConfig("127.0.0.1", 5432)
+		wantErr := errors.New("user connection setup failed")
+		config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return wantErr }
+		pm := newPoolManager(config, 1)
+		t.Cleanup(pm.close)
+		newRouter(pm)
+		configured := pm.getConfig()
+		assert.Same(t, wantErr, configured.BeforeConnect(context.Background(), configured.ConnConfig))
+	})
+}
+
+func TestRouterOnQueryError(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		err   error
+		evict bool
+	}{
+		{"Success", nil, false},
+		{"OrdinaryError", errors.New("query canceled"), false},
+		{"OtherSQLState", &pgconn.PgError{Code: "23505"}, false},
+		{"Invalidated", &pgconn.PgError{Code: "42999"}, true},
+		{"WrappedInvalidated", fmt.Errorf("execution failed: %w", &pgconn.PgError{Code: "42999"}), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRouter(newTestPoolManager(t))
+			a := preparedStatementMetadata{Query: "INSERT INTO accounts VALUES ($1)"}
+			b := preparedStatementMetadata{Query: "INSERT INTO orders VALUES ($1)"}
+			r.metadata.Set(a)
+			r.metadata.Set(b)
+			r.onQueryError(a.Query, tt.err)
+
+			_, ok := r.metadata.Get(a.Query)
+			assert.Equal(t, !tt.evict, ok)
+			_, ok = r.metadata.Get(b.Query)
+			assert.True(t, ok)
+		})
+	}
+}
 
 // staleIndexStrategy always returns an index that is out of range for the
 // current pool count.

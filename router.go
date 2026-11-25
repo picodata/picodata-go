@@ -1,11 +1,14 @@
 package picodata
 
 import (
+	"context"
 	"log/slog"
 
 	"git.picodata.io/core/drivers/picodata-go/strategies"
 	tpm "git.picodata.io/core/drivers/picodata-go/topology"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,6 +21,7 @@ type router struct {
 	logger          *slog.Logger
 	pm              *poolManager
 	balanceStrategy strategies.BalanceStrategy
+	metadata        *queryMetadataCache
 }
 
 type routerOption func(*router)
@@ -39,13 +43,57 @@ func newRouter(pm *poolManager, opts ...routerOption) *router {
 		logger:          slog.New(slog.DiscardHandler),
 		pm:              pm,
 		balanceStrategy: strategies.NewRoundRobinStrategy(),
+		metadata:        newQueryMetadataCache(defaultQueryMetadataCapacity),
 	}
 
 	for _, opt := range opts {
 		opt(r)
 	}
 
+	r.configureMetadataNotices()
+
 	return r
+}
+
+// configureMetadataNotices runs before any pools open. Callbacks capture only
+// the cache so the pool manager does not retain the router.
+func (r *router) configureMetadataNotices() {
+	metadata := r.metadata
+	beforeConnect := r.pm.config.BeforeConnect
+	r.pm.config.BeforeConnect = func(ctx context.Context, config *pgx.ConnConfig) error {
+		if beforeConnect != nil {
+			if err := beforeConnect(ctx, config); err != nil {
+				return err
+			}
+		}
+
+		if config.RuntimeParams == nil {
+			config.RuntimeParams = make(map[string]string)
+		}
+
+		// Ask Picodata to send query metadata in a NOTICE when it parses a query.
+		config.RuntimeParams["pico_query_metadata"] = "true"
+
+		// Ask Picodata to return SQLSTATE 42999 when a schema change invalidates
+		// a prepared statement, so the driver can evict the query's metadata.
+		config.RuntimeParams["pico_stmt_invalidation"] = "true"
+
+		onNotice := config.OnNotice
+		config.OnNotice = func(conn *pgconn.PgConn, notice *pgconn.Notice) {
+			metadata.onMetadataNotice(notice)
+			if onNotice != nil {
+				onNotice(conn, notice)
+			}
+		}
+
+		return nil
+	}
+}
+
+func (r *router) onQueryError(sql string, err error) {
+	if isStmtInvalidatedError(err) {
+		r.metadata.Evict(sql)
+	}
 }
 
 func (r *router) nextConnection() *pgxpool.Pool {
