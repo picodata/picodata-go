@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"git.picodata.io/core/drivers/picodata-go/bucket"
 	"git.picodata.io/core/drivers/picodata-go/internal/testenv"
 	"git.picodata.io/core/drivers/picodata-go/topology"
 	"git.picodata.io/core/drivers/picodata-go/topology/source/static"
@@ -70,7 +71,7 @@ func TestClientQueryMetadataCollection(t *testing.T) {
 	tier := "default"
 	want := preparedStatementMetadata{
 		Query: insertSQL, Tier: &tier,
-		DKMeta: []distributionKeyParameter{{Index: 2, OID: pgtype.Int8OID}},
+		DKMeta: []bucket.KeyParameter{{Index: 2, OID: pgtype.Int8OID}},
 	}
 	metadata, ok := client.router.metadata.Get(insertSQL)
 	require.True(t, ok)
@@ -95,7 +96,7 @@ func TestClientQueryMetadataCollection(t *testing.T) {
 	assert.Equal(t, []item{{ID: 1, Name: "first"}, {ID: 2, Name: "second"}}, items)
 	metadata, ok = client.router.metadata.Get(readSQL)
 	require.True(t, ok, "an empty distribution key is valid collected metadata")
-	assert.Equal(t, preparedStatementMetadata{Query: readSQL, Tier: &tier, DKMeta: []distributionKeyParameter{}}, metadata)
+	assert.Equal(t, preparedStatementMetadata{Query: readSQL, Tier: &tier, DKMeta: []bucket.KeyParameter{}}, metadata)
 }
 
 func TestClientQueryMetadataInvalidation(t *testing.T) {
@@ -141,7 +142,7 @@ func TestClientQueryMetadataInvalidation(t *testing.T) {
 	tier := "default"
 	assert.Equal(t, preparedStatementMetadata{
 		Query: sqlA, Tier: &tier,
-		DKMeta: []distributionKeyParameter{{Index: 1, OID: pgtype.Int8OID}},
+		DKMeta: []bucket.KeyParameter{{Index: 1, OID: pgtype.Int8OID}},
 	}, metadata)
 	_, ok = client.router.metadata.Get(sqlB)
 	assert.True(t, ok)

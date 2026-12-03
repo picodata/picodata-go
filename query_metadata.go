@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 
+	"git.picodata.io/core/drivers/picodata-go/bucket"
+
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -21,13 +23,7 @@ const (
 type preparedStatementMetadata struct {
 	Query  string
 	Tier   *string
-	DKMeta []distributionKeyParameter
-}
-
-// distributionKeyParameter identifies a bind parameter and its PostgreSQL type.
-type distributionKeyParameter struct {
-	Index uint16 // 1-based parameter index
-	OID   uint32
+	DKMeta []bucket.KeyParameter
 }
 
 // parseQueryMetadataNotice ignores unrelated notices and malformed metadata.
@@ -45,7 +41,7 @@ func parseQueryMetadataNotice(message string) (preparedStatementMetadata, bool) 
 	metadata := preparedStatementMetadata{
 		Query:  *payload.Query,
 		Tier:   payload.Tier,
-		DKMeta: make([]distributionKeyParameter, 0, len(payload.DKMeta)),
+		DKMeta: make([]bucket.KeyParameter, 0, len(payload.DKMeta)),
 	}
 
 	for _, raw := range payload.DKMeta {
@@ -59,7 +55,7 @@ func parseQueryMetadataNotice(message string) (preparedStatementMetadata, bool) 
 		}
 
 		metadata.DKMeta = append(metadata.DKMeta,
-			distributionKeyParameter{
+			bucket.KeyParameter{
 				Index: uint16(pair[0]),
 				OID:   pair[1],
 			},

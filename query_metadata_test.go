@@ -4,6 +4,8 @@ import (
 	"sync"
 	"testing"
 
+	"git.picodata.io/core/drivers/picodata-go/bucket"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,20 +23,20 @@ func TestParseQueryMetadataNotice(t *testing.T) {
 			`{"query":"INSERT INTO orders VALUES ($1, $2)","tier":"default","dk_meta":[[2,25],[1,20]]}`,
 			preparedStatementMetadata{
 				Query: "INSERT INTO orders VALUES ($1, $2)", Tier: &tier,
-				DKMeta: []distributionKeyParameter{{Index: 2, OID: 25}, {Index: 1, OID: 20}},
+				DKMeta: []bucket.KeyParameter{{Index: 2, OID: 25}, {Index: 1, OID: 20}},
 			},
 			true,
 		},
 		{
 			"EmptyKey",
 			`{"query":"SELECT * FROM orders","tier":"default","dk_meta":[]}`,
-			preparedStatementMetadata{Query: "SELECT * FROM orders", Tier: &tier, DKMeta: []distributionKeyParameter{}},
+			preparedStatementMetadata{Query: "SELECT * FROM orders", Tier: &tier, DKMeta: []bucket.KeyParameter{}},
 			true,
 		},
 		{
 			"NullTier",
 			`{"query":"SELECT 1","tier":null,"dk_meta":[]}`,
-			preparedStatementMetadata{Query: "SELECT 1", DKMeta: []distributionKeyParameter{}},
+			preparedStatementMetadata{Query: "SELECT 1", DKMeta: []bucket.KeyParameter{}},
 			true,
 		},
 		{"UnrelatedNotice", `relation "orders" already exists, skipping`, preparedStatementMetadata{}, false},
@@ -57,8 +59,8 @@ func TestQueryMetadataCache(t *testing.T) {
 		sqlC = "SELECT * FROM orders"
 	)
 	tier := "default"
-	a := preparedStatementMetadata{Query: sqlA, Tier: &tier, DKMeta: []distributionKeyParameter{{Index: 1, OID: 20}}}
-	b := preparedStatementMetadata{Query: sqlB, Tier: &tier, DKMeta: []distributionKeyParameter{}}
+	a := preparedStatementMetadata{Query: sqlA, Tier: &tier, DKMeta: []bucket.KeyParameter{{Index: 1, OID: 20}}}
+	b := preparedStatementMetadata{Query: sqlB, Tier: &tier, DKMeta: []bucket.KeyParameter{}}
 
 	t.Run("GetSetEvict", func(t *testing.T) {
 		cache := newQueryMetadataCache(2)
@@ -76,7 +78,7 @@ func TestQueryMetadataCache(t *testing.T) {
 		assert.Equal(t, b, got)
 
 		newTier := "storage"
-		replacement := preparedStatementMetadata{Query: sqlA, Tier: &newTier, DKMeta: []distributionKeyParameter{{Index: 2, OID: 25}}}
+		replacement := preparedStatementMetadata{Query: sqlA, Tier: &newTier, DKMeta: []bucket.KeyParameter{{Index: 2, OID: 25}}}
 		cache.Set(replacement)
 		got, ok = cache.Get(sqlA)
 		require.True(t, ok)
@@ -108,7 +110,7 @@ func TestQueryMetadataCache(t *testing.T) {
 	t.Run("CopiesValues", func(t *testing.T) {
 		cache := newQueryMetadataCache(1)
 		inputTier := "default"
-		input := preparedStatementMetadata{Query: sqlA, Tier: &inputTier, DKMeta: []distributionKeyParameter{{Index: 1, OID: 20}}}
+		input := preparedStatementMetadata{Query: sqlA, Tier: &inputTier, DKMeta: []bucket.KeyParameter{{Index: 1, OID: 20}}}
 		cache.Set(input)
 		inputTier = "changed"
 		input.DKMeta[0].Index = 2
@@ -118,7 +120,7 @@ func TestQueryMetadataCache(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, a, got)
 		*got.Tier = "changed again"
-		got.DKMeta[0] = distributionKeyParameter{Index: 3, OID: 25}
+		got.DKMeta[0] = bucket.KeyParameter{Index: 3, OID: 25}
 
 		got, ok = cache.Get(sqlA)
 		require.True(t, ok)
@@ -143,7 +145,7 @@ func TestQueryMetadataCacheConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	metadata := preparedStatementMetadata{Query: queries[0], DKMeta: []distributionKeyParameter{}}
+	metadata := preparedStatementMetadata{Query: queries[0], DKMeta: []bucket.KeyParameter{}}
 	cache.Set(metadata)
 	got, ok := cache.Get(metadata.Query)
 	require.True(t, ok)
