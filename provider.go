@@ -93,6 +93,17 @@ func (pm *poolManager) pick(selector uint64) *pgxpool.Pool {
 	return pools[index].pool
 }
 
+// getByUUID returns the pool for uuid in the current snapshot, or nil.
+func (pm *poolManager) getByUUID(uuid string) *pgxpool.Pool {
+	for _, inst := range *pm.instances.Load() {
+		if inst.uuid == uuid {
+			return inst.pool
+		}
+	}
+
+	return nil
+}
+
 // allowNode reports whether every configured filter accepts the node.
 func allowNode(node tpm.NodeInfo, filters []filter.Filter) bool {
 	for _, filter := range filters {
@@ -283,7 +294,7 @@ func (pm *poolManager) close() {
 
 	pm.closed = true
 
-	// Empty the rotation first: a racing pick then finds nothing rather than a
+	// Empty the rotation first: a racing lookup then finds nothing rather than a
 	// pool already going away, and no further Add can reach pm.closing.
 	current := *pm.instances.Load()
 	pm.instances.Store(new([]instance))

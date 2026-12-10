@@ -392,6 +392,7 @@ func TestClientForbiddenTiers(t *testing.T) {
 		// every one of them has to be absent.
 		for _, id := range arbiters {
 			assert.NotContains(t, pooled, id)
+			assert.Nil(t, client.pm.getByUUID(id))
 			assert.Contains(t, full.Nodes, id)
 		}
 		assert.Equal(t, cluster.Replicasets, full.Replicasets)
@@ -399,6 +400,7 @@ func TestClientForbiddenTiers(t *testing.T) {
 
 		assert.Subset(t, pooled, allowed)
 		assert.Equal(t, len(allowed), client.pm.PoolSize())
+		assert.NotNil(t, client.pm.getByUUID(allowed[0]))
 
 		var one int
 		require.NoError(t, client.QueryRow(ctx, "SELECT 1").Scan(&one))

@@ -31,6 +31,7 @@ func TestPoolManagerReconcile(t *testing.T) {
 		assert.Empty(t, rotation(pm))
 		assert.Equal(t, 0, pm.PoolSize())
 		assert.Nil(t, pm.pick(0))
+		assert.Nil(t, pm.getByUUID("uuid-1"))
 	})
 
 	t.Run("OpensPoolsForOnlineNodes", func(t *testing.T) {
@@ -45,9 +46,13 @@ func TestPoolManagerReconcile(t *testing.T) {
 		require.Len(t, pools, 2)
 		assert.Equal(t, 2, pm.PoolSize())
 		assert.ElementsMatch(t, []string{"uuid-1", "uuid-2"}, uuidsOf(pools))
+		assert.Nil(t, pm.getByUUID("unknown"))
 
 		// The address is not the key, so it has to land in the pool config.
 		for _, inst := range pools {
+			require.NotNil(t, inst.pool)
+			assert.Same(t, inst.pool, pm.getByUUID(inst.uuid))
+
 			cfg := inst.pool.Config().ConnConfig
 
 			assert.Equal(t, "127.0.0.1", cfg.Host)
@@ -199,6 +204,7 @@ func TestPoolManagerReconcile(t *testing.T) {
 		))
 
 		assert.Equal(t, []string{"uuid-1"}, uuidsOf(rotation(pm)))
+		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("IgnoresUnknownState", func(t *testing.T) {
@@ -234,9 +240,12 @@ func TestPoolManagerReconcile(t *testing.T) {
 			node("uuid-1", "127.0.0.1:5433"),
 			node("uuid-2", "127.0.0.1:5434"),
 		))
+		require.NotNil(t, pm.getByUUID("uuid-2"))
+
 		pm.reconcile(snapshot(2, node("uuid-1", "127.0.0.1:5433")))
 
 		assert.Equal(t, []string{"uuid-1"}, uuidsOf(rotation(pm)))
+		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("SurvivorsKeepTheirPoolAndPosition", func(t *testing.T) {
@@ -271,7 +280,10 @@ func TestPoolManagerReconcile(t *testing.T) {
 		require.Len(t, second, 3)
 		assert.Equal(t, append(expected, "uuid-4"), uuidsOf(second))
 		for _, inst := range second[:2] {
-			assert.Same(t, poolFor[inst.uuid], inst.pool)
+			original := poolFor[inst.uuid]
+			require.NotNil(t, original)
+			assert.Same(t, original, inst.pool)
+			assert.Same(t, original, pm.getByUUID(inst.uuid))
 		}
 	})
 
@@ -293,7 +305,9 @@ func TestPoolManagerReconcile(t *testing.T) {
 		second := rotation(pm)
 
 		require.Len(t, second, 1)
+		require.NotNil(t, second[0].pool)
 		assert.NotSame(t, old, second[0].pool)
+		assert.Same(t, second[0].pool, pm.getByUUID("uuid-1"))
 		assert.Equal(t, "127.0.0.1:5444", second[0].addr)
 		assert.Equal(t, uint16(5444), second[0].pool.Config().ConnConfig.Port)
 
@@ -362,11 +376,16 @@ func TestPoolManagerReconcile(t *testing.T) {
 	t.Run("ReconcileAfterCloseIsRefused", func(t *testing.T) {
 		pm := newTestPoolManager(t)
 		pm.reconcile(snapshot(1, node("uuid-1", "127.0.0.1:5433")))
+		require.NotNil(t, pm.getByUUID("uuid-1"))
+
 		pm.close()
+		assert.Nil(t, pm.getByUUID("uuid-1"))
 
 		assert.Equal(t, 0, pm.reconcile(snapshot(2, node("uuid-2", "127.0.0.1:5434"))))
 		assert.Equal(t, 0, pm.PoolSize())
 		assert.Nil(t, pm.pick(0))
+		assert.Nil(t, pm.getByUUID("uuid-1"))
+		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("StaleSnapshotIsIgnored", func(t *testing.T) {
@@ -376,10 +395,16 @@ func TestPoolManagerReconcile(t *testing.T) {
 			node("uuid-1", "127.0.0.1:5433"),
 			node("uuid-2", "127.0.0.1:5434"),
 		))
+		pools := rotation(pm)
+
 		pm.reconcile(snapshot(4, node("uuid-1", "127.0.0.1:5433")))
 
 		assert.ElementsMatch(t, []string{"uuid-1", "uuid-2"}, uuidsOf(rotation(pm)))
 		assert.Equal(t, 2, pm.PoolSize())
+		for _, inst := range pools {
+			require.NotNil(t, inst.pool)
+			assert.Same(t, inst.pool, pm.getByUUID(inst.uuid))
+		}
 
 		// The same version is not stale: sources may reuse one.
 		assert.Equal(t, 1, pm.reconcile(snapshot(5, node("uuid-1", "127.0.0.1:5433"))))
