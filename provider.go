@@ -15,10 +15,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// instance holds a connection pool and bucket ranges
+// for which the instance is the current master.
 type instance struct {
-	uuid string
-	addr string
-	pool *pgxpool.Pool
+	uuid         string
+	addr         string
+	pool         *pgxpool.Pool
+	bucketRanges map[string][]tpm.BucketRange
 }
 
 type poolManager struct {
@@ -93,13 +96,16 @@ func (pm *poolManager) pick(selector uint64) *pgxpool.Pool {
 	return pools[index].pool
 }
 
-// getByUUID returns the pool for uuid in the current snapshot, or nil.
-func (pm *poolManager) getByUUID(uuid string) *pgxpool.Pool {
+func (pm *poolManager) getByBucket(tier string, bucketID uint64) *pgxpool.Pool {
 	for _, inst := range *pm.instances.Load() {
-		if inst.uuid == uuid {
-			return inst.pool
+		for _, bucketRange := range inst.bucketRanges[tier] {
+			if bucketID >= bucketRange.Start && bucketID <= bucketRange.End {
+				return inst.pool
+			}
 		}
 	}
+
+	pm.logger.Debug("no master pool for bucket", "tier", tier, "bucket_id", bucketID)
 
 	return nil
 }
@@ -178,6 +184,9 @@ func (pm *poolManager) reconcile(snapshot tpm.Snapshot) int {
 			continue
 		}
 
+		// Rebuild bucket ranges on every topology update
+		inst.bucketRanges = nil
+
 		next = append(next, inst)
 		kept[inst.uuid] = struct{}{}
 	}
@@ -223,6 +232,37 @@ func (pm *poolManager) reconcile(snapshot tpm.Snapshot) int {
 			slog.String("uuid", uuid),
 			slog.String("address", node.Address),
 		)
+	}
+
+	indexByUUID := make(map[string]int, len(next))
+	for i := range next {
+		inst := &next[i]
+		// An empty master ID denotes an unknown master and must not
+		// match an instance with an empty ID.
+		if inst.uuid != "" {
+			indexByUUID[inst.uuid] = i
+		}
+	}
+
+	report := snapshot.Clone()
+	for tier, ranges := range report.BucketRanges {
+		for _, bucketRange := range ranges {
+			replicaset, ok := report.Replicasets[bucketRange.ReplicasetID]
+			if !ok {
+				continue
+			}
+
+			index, ok := indexByUUID[replicaset.CurrentMasterID]
+			if !ok {
+				continue
+			}
+
+			inst := &next[index]
+			if inst.bucketRanges == nil {
+				inst.bucketRanges = make(map[string][]tpm.BucketRange)
+			}
+			inst.bucketRanges[tier] = append(inst.bucketRanges[tier], bucketRange)
+		}
 	}
 
 	pm.instances.Store(&next)

@@ -24,6 +24,110 @@ type excludeNodeByID string
 // Allow implements [filter.Filter] by rejecting the node with the specified ID.
 func (id excludeNodeByID) Allow(node tpm.NodeInfo) bool { return node.ID != string(id) }
 
+func TestPoolManagerGetByBucket(t *testing.T) {
+	pm := newTestPoolManager(t)
+	cluster := snapshot(1,
+		node("node-1", "127.0.0.1:5432"),
+		node("node-2", "127.0.0.1:5433"),
+		node("node-3", "127.0.0.1:5434"),
+		node("offline", "127.0.0.1:5435", tpm.StateOffline),
+		node("", "127.0.0.1:5436"), // An anonymous pool exercises missing master IDs.
+	)
+	cluster.Replicasets = map[string]tpm.ReplicasetInfo{
+		"rs-1":      {ID: "rs-1", Tier: "default", CurrentMasterID: "node-1"},
+		"rs-2":      {ID: "rs-2", Tier: "default", CurrentMasterID: "node-2"},
+		"rs-3":      {ID: "rs-3", Tier: "other", CurrentMasterID: "node-3"},
+		"no-master": {ID: "no-master", Tier: "incomplete"},
+		"offline":   {ID: "offline", Tier: "incomplete", CurrentMasterID: "offline"},
+	}
+	cluster.ClusterTopology.BucketRanges = map[string][]tpm.BucketRange{
+		"default": {
+			{Start: 1, End: 100, ReplicasetID: "rs-1"},
+			{Start: 101, End: 200, ReplicasetID: "rs-2"},
+			{Start: 251, End: 300, ReplicasetID: "rs-1"},
+		},
+		"other": {{Start: 1, End: 100, ReplicasetID: "rs-3"}},
+		"incomplete": {
+			{Start: 1, End: 100, ReplicasetID: "missing"},
+			{Start: 101, End: 200, ReplicasetID: "no-master"},
+			{Start: 201, End: 300, ReplicasetID: "offline"},
+		},
+	}
+	require.Equal(t, 4, pm.reconcile(cluster))
+	previous := rotation(pm)
+	indexByUUID := make(map[string]int, len(previous))
+	for i, inst := range previous {
+		indexByUUID[inst.uuid] = i
+	}
+
+	for _, tt := range []struct {
+		name     string
+		tier     string
+		bucketID uint64
+		masterID string
+	}{
+		{"LowerBoundary", "default", 1, "node-1"},
+		{"UpperBoundary", "default", 100, "node-1"},
+		{"NextRange", "default", 101, "node-2"},
+		{"OtherTier", "other", 50, "node-3"},
+		{"Gap", "default", 225, ""},
+		{"ZeroBucketID", "default", 0, ""},
+		{"BeyondLastRange", "default", 301, ""},
+		{"UnknownTier", "unknown", 50, ""},
+		{"MissingReplicaset", "incomplete", 50, ""},
+		{"UnknownMaster", "incomplete", 150, ""},
+		{"UnavailableMasterPool", "incomplete", 250, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := pm.getByBucket(tt.tier, tt.bucketID)
+			if tt.masterID == "" {
+				assert.Nil(t, pool)
+				return
+			}
+
+			require.Contains(t, indexByUUID, tt.masterID)
+			assert.Same(t, previous[indexByUUID[tt.masterID]].pool, pool)
+		})
+	}
+
+	t.Run("UpdateWithReusedPools", func(t *testing.T) {
+		oldMasterIndex := indexByUUID["node-1"]
+		newMasterIndex := indexByUUID["node-2"]
+		newMasterPool := previous[newMasterIndex].pool
+
+		next := testSnapshot{cluster.Clone()}
+		next.ClusterTopology.Version++
+		rs := next.Replicasets["rs-1"]
+		rs.CurrentMasterID = "node-2"
+		next.Replicasets[rs.ID] = rs
+		require.Equal(t, 4, pm.reconcile(next))
+
+		assert.Same(t, newMasterPool, pm.getByBucket("default", 50))
+		assert.Equal(t, []tpm.BucketRange{
+			{Start: 1, End: 100, ReplicasetID: "rs-1"},
+			{Start: 251, End: 300, ReplicasetID: "rs-1"},
+		}, previous[oldMasterIndex].bucketRanges["default"])
+		assert.Equal(t, []tpm.BucketRange{
+			{Start: 101, End: 200, ReplicasetID: "rs-2"},
+		}, previous[newMasterIndex].bucketRanges["default"])
+
+		partial := testSnapshot{next.Clone()}
+		partial.ClusterTopology.Version++
+		delete(partial.ClusterTopology.BucketRanges, "default")
+		require.Equal(t, 4, pm.reconcile(partial))
+
+		assert.Nil(t, pm.getByBucket("default", 50))
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		require.NotNil(t, pm.getByBucket("other", 50))
+
+		pm.close()
+
+		assert.Nil(t, pm.getByBucket("other", 50))
+	})
+}
+
 func TestPoolManagerReconcile(t *testing.T) {
 	t.Run("StartsEmpty", func(t *testing.T) {
 		pm := newTestPoolManager(t)
@@ -31,7 +135,6 @@ func TestPoolManagerReconcile(t *testing.T) {
 		assert.Empty(t, rotation(pm))
 		assert.Equal(t, 0, pm.PoolSize())
 		assert.Nil(t, pm.pick(0))
-		assert.Nil(t, pm.getByUUID("uuid-1"))
 	})
 
 	t.Run("OpensPoolsForOnlineNodes", func(t *testing.T) {
@@ -46,12 +149,10 @@ func TestPoolManagerReconcile(t *testing.T) {
 		require.Len(t, pools, 2)
 		assert.Equal(t, 2, pm.PoolSize())
 		assert.ElementsMatch(t, []string{"uuid-1", "uuid-2"}, uuidsOf(pools))
-		assert.Nil(t, pm.getByUUID("unknown"))
 
 		// The address is not the key, so it has to land in the pool config.
 		for _, inst := range pools {
 			require.NotNil(t, inst.pool)
-			assert.Same(t, inst.pool, pm.getByUUID(inst.uuid))
 
 			cfg := inst.pool.Config().ConnConfig
 
@@ -204,7 +305,6 @@ func TestPoolManagerReconcile(t *testing.T) {
 		))
 
 		assert.Equal(t, []string{"uuid-1"}, uuidsOf(rotation(pm)))
-		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("IgnoresUnknownState", func(t *testing.T) {
@@ -240,12 +340,11 @@ func TestPoolManagerReconcile(t *testing.T) {
 			node("uuid-1", "127.0.0.1:5433"),
 			node("uuid-2", "127.0.0.1:5434"),
 		))
-		require.NotNil(t, pm.getByUUID("uuid-2"))
+		require.ElementsMatch(t, []string{"uuid-1", "uuid-2"}, uuidsOf(rotation(pm)))
 
 		pm.reconcile(snapshot(2, node("uuid-1", "127.0.0.1:5433")))
 
 		assert.Equal(t, []string{"uuid-1"}, uuidsOf(rotation(pm)))
-		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("SurvivorsKeepTheirPoolAndPosition", func(t *testing.T) {
@@ -283,7 +382,6 @@ func TestPoolManagerReconcile(t *testing.T) {
 			original := poolFor[inst.uuid]
 			require.NotNil(t, original)
 			assert.Same(t, original, inst.pool)
-			assert.Same(t, original, pm.getByUUID(inst.uuid))
 		}
 	})
 
@@ -307,7 +405,6 @@ func TestPoolManagerReconcile(t *testing.T) {
 		require.Len(t, second, 1)
 		require.NotNil(t, second[0].pool)
 		assert.NotSame(t, old, second[0].pool)
-		assert.Same(t, second[0].pool, pm.getByUUID("uuid-1"))
 		assert.Equal(t, "127.0.0.1:5444", second[0].addr)
 		assert.Equal(t, uint16(5444), second[0].pool.Config().ConnConfig.Port)
 
@@ -375,17 +472,13 @@ func TestPoolManagerReconcile(t *testing.T) {
 
 	t.Run("ReconcileAfterCloseIsRefused", func(t *testing.T) {
 		pm := newTestPoolManager(t)
-		pm.reconcile(snapshot(1, node("uuid-1", "127.0.0.1:5433")))
-		require.NotNil(t, pm.getByUUID("uuid-1"))
+		require.Equal(t, 1, pm.reconcile(snapshot(1, node("uuid-1", "127.0.0.1:5433"))))
 
 		pm.close()
-		assert.Nil(t, pm.getByUUID("uuid-1"))
 
 		assert.Equal(t, 0, pm.reconcile(snapshot(2, node("uuid-2", "127.0.0.1:5434"))))
 		assert.Equal(t, 0, pm.PoolSize())
 		assert.Nil(t, pm.pick(0))
-		assert.Nil(t, pm.getByUUID("uuid-1"))
-		assert.Nil(t, pm.getByUUID("uuid-2"))
 	})
 
 	t.Run("StaleSnapshotIsIgnored", func(t *testing.T) {
@@ -399,11 +492,12 @@ func TestPoolManagerReconcile(t *testing.T) {
 
 		pm.reconcile(snapshot(4, node("uuid-1", "127.0.0.1:5433")))
 
-		assert.ElementsMatch(t, []string{"uuid-1", "uuid-2"}, uuidsOf(rotation(pm)))
+		after := rotation(pm)
+		require.Equal(t, uuidsOf(pools), uuidsOf(after))
 		assert.Equal(t, 2, pm.PoolSize())
-		for _, inst := range pools {
+		for i, inst := range pools {
 			require.NotNil(t, inst.pool)
-			assert.Same(t, inst.pool, pm.getByUUID(inst.uuid))
+			assert.Same(t, inst.pool, after[i].pool)
 		}
 
 		// The same version is not stale: sources may reuse one.

@@ -104,7 +104,7 @@ func TestFetchTopology(t *testing.T) {
 			assert.GreaterOrEqual(t, bucketRange.End, bucketRange.Start)
 			assert.LessOrEqual(t, bucketRange.End, got.BucketCounts[tier])
 			if i > 0 {
-				assert.GreaterOrEqual(t, bucketRange.Start, ranges[i-1].Start)
+				assert.Greater(t, bucketRange.Start, ranges[i-1].End)
 			}
 		}
 	}
