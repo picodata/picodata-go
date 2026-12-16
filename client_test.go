@@ -2,6 +2,7 @@ package picodata
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -26,79 +28,108 @@ func (f topologySourceFunc) Fetch(ctx context.Context) (*topology.ClusterTopolog
 	return f(ctx)
 }
 
-func newMetadataTestClient(t *testing.T, tables ...string) (context.Context, *Client, *pgx.Conn) {
+func newMetadataTestClient(t *testing.T, config *pgxpool.Config, table string) (context.Context, *Client, *pgx.Conn) {
 	t.Helper()
 	testenv.RequireCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	testenv.WaitReady(t, ctx, 1, 1)
 
-	config, err := ParseConfig(testenv.URI())
-	require.NoError(t, err)
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
 	address := net.JoinHostPort(config.ConnConfig.Host, fmt.Sprint(config.ConnConfig.Port))
 	client, err := NewWithConfig(ctx, config, WithTopologySource(static.New([]string{address})), WithMaxConnPerInstance(1))
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
-	// Recovery checks require all user queries to share one pool connection.
-	pools := rotation(client.pm)
-	require.Len(t, pools, 1)
-	require.Equal(t, int32(1), pools[0].pool.Config().MaxConns)
+
 	ddl, err := pgx.ConnectConfig(ctx, config.ConnConfig)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, ddl.Close(context.Background())) })
-	for _, table := range tables {
-		_, err := ddl.Exec(ctx, "CREATE TABLE "+table+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cleanupCancel()
-			_, err := ddl.Exec(cleanupCtx, "DROP TABLE IF EXISTS "+table)
-			assert.NoError(t, err)
-		})
-	}
+	_, err = ddl.Exec(ctx, "CREATE TABLE "+table+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_, err := ddl.Exec(cleanupCtx, "DROP TABLE IF EXISTS "+table)
+		assert.NoError(t, err)
+	})
 
 	return ctx, client, ddl
 }
 
-func TestClientQueryMetadataCollection(t *testing.T) {
-	ctx, client, _ := newMetadataTestClient(t, "metadata_items")
-	const insertSQL = "INSERT INTO metadata_items (name, id) VALUES ($1, $2)"
-	_, ok := client.router.metadata.Get(insertSQL)
-	require.False(t, ok)
-	tag, err := client.Exec(ctx, insertSQL, "first", int64(1))
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, tag.RowsAffected())
-	tier := "default"
-	want := preparedStatementMetadata{
-		Query: insertSQL, Tier: &tier,
-		DKMeta: []bucket.KeyParameter{{Index: 2, OID: pgtype.Int8OID}},
+func observeQueryMetadata(config *pgxpool.Config) map[string][]preparedStatementMetadata {
+	notices := make(map[string][]preparedStatementMetadata)
+	config.ConnConfig.OnNotice = func(_ *pgconn.PgConn, notice *pgconn.Notice) {
+		if metadata, ok := parseQueryMetadataNotice(notice.Message); ok {
+			notices[metadata.Query] = append(notices[metadata.Query], metadata)
+		}
 	}
-	metadata, ok := client.router.metadata.Get(insertSQL)
-	require.True(t, ok)
-	assert.Equal(t, want, metadata)
-
-	_, err = client.Exec(ctx, insertSQL, "second", int64(2))
-	require.NoError(t, err)
-	_, ok = client.router.metadata.Get(insertSQL)
-	require.True(t, ok)
-
-	const readSQL = "SELECT id, name FROM metadata_items ORDER BY id"
-	_, ok = client.router.metadata.Get(readSQL)
-	require.False(t, ok)
-	rows, err := client.Query(ctx, readSQL)
-	require.NoError(t, err)
-	type item struct {
-		ID   int64
-		Name string
-	}
-	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[item])
-	require.NoError(t, err)
-	assert.Equal(t, []item{{ID: 1, Name: "first"}, {ID: 2, Name: "second"}}, items)
-	metadata, ok = client.router.metadata.Get(readSQL)
-	require.True(t, ok, "an empty distribution key is valid collected metadata")
-	assert.Equal(t, preparedStatementMetadata{Query: readSQL, Tier: &tier, DKMeta: []bucket.KeyParameter{}}, metadata)
+	return notices
 }
 
+// TestClientConfigureMetadataNotices checks that client construction enables
+// metadata and invalidation, preserves both sources of user notice callbacks,
+// and propagates an error from the user's BeforeConnect hook.
+func TestClientConfigureMetadataNotices(t *testing.T) {
+	for _, source := range []string{"Config", "BeforeConnect"} {
+		t.Run(source, func(t *testing.T) {
+			config := newMockConfig("127.0.0.1", 5432)
+			conn := &pgconn.PgConn{}
+			var notices []*pgconn.Notice
+			handler := func(gotConn *pgconn.PgConn, notice *pgconn.Notice) {
+				assert.Same(t, conn, gotConn)
+				notices = append(notices, notice)
+			}
+			if source == "Config" {
+				config.ConnConfig.OnNotice = handler
+			}
+			var beforeCalls int
+			config.BeforeConnect = func(_ context.Context, cfg *pgx.ConnConfig) error {
+				beforeCalls++
+				cfg.RuntimeParams["application_name"] = "metadata-test"
+				if source == "BeforeConnect" {
+					cfg.OnNotice = handler
+				}
+				return nil
+			}
+			client, err := NewWithConfig(context.Background(), config, WithTopologySource(static.New([]string{"127.0.0.1:5432"})))
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+			configured := client.Config()
+			require.NoError(t, configured.BeforeConnect(context.Background(), configured.ConnConfig))
+			assert.Equal(t, 1, beforeCalls)
+			assert.Equal(t, "metadata-test", configured.ConnConfig.RuntimeParams["application_name"])
+			assert.Equal(t, "true", configured.ConnConfig.RuntimeParams["pico_query_metadata"])
+			assert.Equal(t, "true", configured.ConnConfig.RuntimeParams["pico_stmt_invalidation"])
+			assert.NotContains(t, config.ConnConfig.RuntimeParams, "pico_query_metadata")
+
+			require.NotNil(t, configured.ConnConfig.OnNotice)
+			for i, notice := range []*pgconn.Notice{
+				{Message: `{"query":"INSERT INTO accounts VALUES ($1)","tier":"default","dk_meta":[[1,20]]}`},
+				{Message: `{"query":"SELECT id FROM accounts","tier":"default","dk_meta":[]}`},
+				{Message: `relation "accounts" already exists, skipping`},
+			} {
+				configured.ConnConfig.OnNotice(conn, notice)
+				require.Len(t, notices, i+1)
+				assert.Same(t, notice, notices[i])
+			}
+		})
+	}
+
+	t.Run("BeforeConnectError", func(t *testing.T) {
+		config := newMockConfig("127.0.0.1", 5432)
+		wantErr := errors.New("user connection setup failed")
+		config.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return wantErr }
+		client, err := NewWithConfig(context.Background(), config, WithTopologySource(static.New([]string{"127.0.0.1:5432"})))
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+		configured := client.Config()
+		assert.Same(t, wantErr, configured.BeforeConnect(context.Background(), configured.ConnConfig))
+	})
+}
+
+// TestClientQueryMetadataInvalidation warms two INSERTs and recreates one table.
+// The stale statement returns 42999. Only that INSERT loses direct routing
+// while it refreshes metadata on the same connection.
 func TestClientQueryMetadataInvalidation(t *testing.T) {
 	const (
 		tableA = "metadata_accounts"
@@ -106,110 +137,145 @@ func TestClientQueryMetadataInvalidation(t *testing.T) {
 		sqlA   = "INSERT INTO " + tableA + " (id) VALUES ($1)"
 		sqlB   = "INSERT INTO " + tableB + " (id) VALUES ($1)"
 	)
-	ctx, client, ddl := newMetadataTestClient(t, tableA, tableB)
-	pool := client.router.nextConnection()
-	conn, err := pool.Acquire(ctx)
+	ctx, config, cluster := shardRoutingTestSetup(t)
+	notices := observeQueryMetadata(config)
+	var acquired *pgx.Conn
+	config.PrepareConn = func(_ context.Context, conn *pgx.Conn) (bool, error) {
+		acquired = conn
+		return true, nil
+	}
+	client, strategy := newShardRoutingTestClient(t, ctx, config, cluster, WithMaxConnPerInstance(1))
+	createShardRoutingTestTable(t, ctx, client, tableA, "name TEXT")
+	createShardRoutingTestTable(t, ctx, client, tableB, "name TEXT")
+	_, err := client.Exec(ctx, sqlA, int64(1))
 	require.NoError(t, err)
-	physical := conn.Conn()
-	conn.Release()
-	_, err = client.Exec(ctx, sqlA, int64(1))
-	require.NoError(t, err)
+	physical := acquired
+	require.NotNil(t, physical)
 	_, err = client.Exec(ctx, sqlB, int64(1))
 	require.NoError(t, err)
-	_, ok := client.router.metadata.Get(sqlA)
-	require.True(t, ok)
-	_, ok = client.router.metadata.Get(sqlB)
-	require.True(t, ok)
+	tier := "default"
+	wantA := preparedStatementMetadata{Query: sqlA, Tier: &tier, DKMeta: []bucket.KeyParameter{{Index: 1, OID: pgtype.Int8OID}}}
+	wantB := preparedStatementMetadata{Query: sqlB, Tier: &tier, DKMeta: []bucket.KeyParameter{{Index: 1, OID: pgtype.Int8OID}}}
+	require.Equal(t, []preparedStatementMetadata{wantA}, notices[sqlA])
+	require.Equal(t, []preparedStatementMetadata{wantB}, notices[sqlB])
 
 	// Recreating A changes its schema version while keeping the SQL valid.
+	ddl, err := pgx.ConnectConfig(ctx, config.ConnConfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, ddl.Close(context.Background())) })
 	_, err = ddl.Exec(ctx, "DROP TABLE "+tableA)
 	require.NoError(t, err)
-	_, err = ddl.Exec(ctx, "CREATE TABLE "+tableA+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
+	_, err = ddl.Exec(ctx, "CREATE TABLE "+tableA+` (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id) IN TIER "default"`)
 	require.NoError(t, err)
+	acquired = nil
 	_, err = client.Exec(ctx, sqlA, int64(2))
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr)
-	assert.Equal(t, "42999", pgErr.Code)
-	_, ok = client.router.metadata.Get(sqlA)
-	assert.False(t, ok)
-	_, ok = client.router.metadata.Get(sqlB)
-	assert.True(t, ok)
+	require.Equal(t, "42999", pgErr.Code)
+	require.Same(t, physical, acquired, "the invalidated statement must execute on the original connection")
 
-	_, err = client.Exec(ctx, sqlA, int64(2))
+	calls := strategy.calls
+	acquired = nil
+	_, err = client.ExecShardAware(ctx, sqlA, int64(2))
 	require.NoError(t, err)
-	metadata, ok := client.router.metadata.Get(sqlA)
-	require.True(t, ok)
-	tier := "default"
-	assert.Equal(t, preparedStatementMetadata{
-		Query: sqlA, Tier: &tier,
-		DKMeta: []bucket.KeyParameter{{Index: 1, OID: pgtype.Int8OID}},
-	}, metadata)
-	_, ok = client.router.metadata.Get(sqlB)
-	assert.True(t, ok)
-	conn, err = pool.Acquire(ctx)
+	require.Equal(t, calls+1, strategy.calls, "the evicted metadata must cause balancing")
+	assert.Same(t, physical, acquired, "recovery must not depend on reconnecting")
+	assert.Equal(t, []preparedStatementMetadata{wantA, wantA}, notices[sqlA])
+
+	// The same key in B proves the bucket was routable while A refreshed its metadata.
+	_, err = client.ExecShardAware(ctx, sqlB, int64(2))
 	require.NoError(t, err)
-	assert.Same(t, physical, conn.Conn(), "recovery must not depend on reconnecting")
-	conn.Release()
+	assert.Equal(t, calls+1, strategy.calls, "the unrelated statement must still route directly")
+	_, err = client.ExecShardAware(ctx, sqlA, int64(3))
+	require.NoError(t, err)
+	assert.Equal(t, calls+1, strategy.calls, "the refreshed statement must route directly again")
 }
 
-func TestClientStatementCacheRecovery(t *testing.T) {
-	for _, tt := range []struct{ name, table string }{
-		{"QueryRow", "query_items"},
-		{"SendBatch.Exec", "batch_items"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, client, ddl := newMetadataTestClient(t, tt.table)
-			pool := client.router.nextConnection()
-			conn, err := pool.Acquire(ctx)
-			require.NoError(t, err)
-			physical := conn.Conn()
-			conn.Release()
-
-			sql := "INSERT INTO " + tt.table + " (id) VALUES ($1)"
-			if tt.name == "QueryRow" {
-				sql = "SELECT id FROM " + tt.table + " WHERE id = $1"
-				_, err = ddl.Exec(ctx, "INSERT INTO "+tt.table+" (id) VALUES (1)")
-				require.NoError(t, err)
-			}
-			run := func(id int64) error {
-				if tt.name == "QueryRow" {
-					var got int64
-					err := client.QueryRow(ctx, sql, id).Scan(&got)
-					if err == nil {
-						assert.Equal(t, id, got)
-					}
-					return err
-				}
-				batch := &pgx.Batch{}
-				batch.Queue(sql, id)
-				results := client.SendBatch(ctx, batch)
-				_, err := results.Exec()
-				closeErr := results.Close()
-				if err != nil {
-					return err
-				}
-				return closeErr
-			}
-			require.NoError(t, run(1))
-			_, err = ddl.Exec(ctx, "DROP TABLE "+tt.table)
-			require.NoError(t, err)
-			_, err = ddl.Exec(ctx, "CREATE TABLE "+tt.table+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
-			require.NoError(t, err)
-			if tt.name == "QueryRow" {
-				_, err = ddl.Exec(ctx, "INSERT INTO "+tt.table+" (id) VALUES (2)")
-				require.NoError(t, err)
-			}
-			err = run(2)
-			var pgErr *pgconn.PgError
-			require.ErrorAs(t, err, &pgErr)
-			assert.Equal(t, "42999", pgErr.Code)
-			require.NoError(t, run(2))
-			conn, err = pool.Acquire(ctx)
-			require.NoError(t, err)
-			assert.Same(t, physical, conn.Conn(), "recovery must not depend on reconnecting")
-			conn.Release()
-		})
+func TestClientQueryRowStatementCacheRecovery(t *testing.T) {
+	config, err := ParseConfig(testenv.URI())
+	require.NoError(t, err)
+	var acquired *pgx.Conn
+	config.PrepareConn = func(_ context.Context, conn *pgx.Conn) (bool, error) {
+		acquired = conn
+		return true, nil
 	}
+	const table = "query_items"
+	const sql = "SELECT id FROM " + table + " WHERE id = $1"
+	ctx, client, ddl := newMetadataTestClient(t, config, table)
+
+	_, err = ddl.Exec(ctx, "INSERT INTO "+table+" (id) VALUES (1)")
+	require.NoError(t, err)
+	var got int64
+	require.NoError(t, client.QueryRow(ctx, sql, int64(1)).Scan(&got))
+	assert.EqualValues(t, 1, got)
+	physical := acquired
+	require.NotNil(t, physical)
+
+	_, err = ddl.Exec(ctx, "DROP TABLE "+table)
+	require.NoError(t, err)
+	_, err = ddl.Exec(ctx, "CREATE TABLE "+table+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
+	require.NoError(t, err)
+	_, err = ddl.Exec(ctx, "INSERT INTO "+table+" (id) VALUES (2)")
+	require.NoError(t, err)
+
+	acquired = nil
+	err = client.QueryRow(ctx, sql, int64(2)).Scan(&got)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, "42999", pgErr.Code)
+	assert.Same(t, physical, acquired, "the invalidated statement must use the original connection")
+
+	acquired = nil
+	require.NoError(t, client.QueryRow(ctx, sql, int64(2)).Scan(&got))
+	assert.EqualValues(t, 2, got)
+	assert.Same(t, physical, acquired, "recovery must not depend on reconnecting")
+}
+
+func TestClientSendBatchStatementCacheRecovery(t *testing.T) {
+	config, err := ParseConfig(testenv.URI())
+	require.NoError(t, err)
+	var acquired *pgx.Conn
+	config.PrepareConn = func(_ context.Context, conn *pgx.Conn) (bool, error) {
+		acquired = conn
+		return true, nil
+	}
+	const table = "batch_items"
+	const sql = "INSERT INTO " + table + " (id) VALUES ($1)"
+	ctx, client, ddl := newMetadataTestClient(t, config, table)
+
+	batch := &pgx.Batch{}
+	batch.Queue(sql, int64(1))
+	results := client.SendBatch(ctx, batch)
+	_, err = results.Exec()
+	require.NoError(t, results.Close())
+	require.NoError(t, err)
+	physical := acquired
+	require.NotNil(t, physical)
+
+	_, err = ddl.Exec(ctx, "DROP TABLE "+table)
+	require.NoError(t, err)
+	_, err = ddl.Exec(ctx, "CREATE TABLE "+table+" (id INTEGER PRIMARY KEY, name TEXT) DISTRIBUTED BY (id)")
+	require.NoError(t, err)
+
+	acquired = nil
+	batch = &pgx.Batch{}
+	batch.Queue(sql, int64(2))
+	results = client.SendBatch(ctx, batch)
+	_, err = results.Exec()
+	_ = results.Close()
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, "42999", pgErr.Code)
+	assert.Same(t, physical, acquired, "the invalidated statement must use the original connection")
+
+	acquired = nil
+	batch = &pgx.Batch{}
+	batch.Queue(sql, int64(2))
+	results = client.SendBatch(ctx, batch)
+	_, err = results.Exec()
+	require.NoError(t, results.Close())
+	require.NoError(t, err)
+	assert.Same(t, physical, acquired, "recovery must not depend on reconnecting")
 }
 
 type topologyListenerFunc func(topology.Snapshot)
@@ -293,6 +359,9 @@ func TestTopologyUpdateIntervalIgnoredWhenUpdatesDisabled(t *testing.T) {
 	}
 }
 
+// TestPoolNoConnections exercises each query entry point on an empty pool.
+// ExecShardAware must return ErrNoConnections for a parameterized INSERT,
+// just as ordinary execution reports an unavailable connection.
 func TestPoolNoConnections(t *testing.T) {
 	ctx := context.Background()
 
@@ -327,6 +396,18 @@ func TestPoolNoConnections(t *testing.T) {
 			_, err = p.Exec(ctx, "SELECT 1")
 		})
 		assert.Error(t, err)
+	})
+
+	t.Run("ExecShardAware", func(t *testing.T) {
+		config := newMockConfig("127.0.0.1", 5432)
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+		p, err := NewWithConfig(ctx, config, WithTopologySource(static.New([]string{"127.0.0.1:5432"})))
+		require.NoError(t, err)
+		p.Close()
+		require.NotPanics(t, func() {
+			_, err = p.ExecShardAware(ctx, "INSERT INTO items (id) VALUES ($1)", int64(1))
+		})
+		assert.ErrorIs(t, err, ErrNoConnections)
 	})
 
 	t.Run("SendBatch", func(t *testing.T) {

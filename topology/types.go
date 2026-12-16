@@ -100,7 +100,8 @@ type Snapshot interface {
 	Node(id string) (NodeInfo, bool)
 	Nodes() []NodeInfo
 	Replicaset(id string) (ReplicasetInfo, bool)
-	BucketCount(tier string) (uint64, bool)
+	// BucketCounts returns a detached map, or nil if counts are unavailable.
+	BucketCounts() map[string]uint64
 	// BucketRanges returns a detached slice and whether the tier is present.
 	// Clone preserves whether the whole bucket map is unavailable (nil).
 	BucketRanges(tier string) ([]BucketRange, bool)

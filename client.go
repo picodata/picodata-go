@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"git.picodata.io/core/drivers/picodata-go/bucket"
 	"git.picodata.io/core/drivers/picodata-go/internal/filter"
 	"git.picodata.io/core/drivers/picodata-go/topology"
 	"git.picodata.io/core/drivers/picodata-go/topology/source/dynamic"
@@ -28,6 +29,8 @@ type Client struct {
 	router   *router
 	pm       *poolManager
 	metadata *queryMetadataCache
+
+	defaultQueryExecMode pgx.QueryExecMode
 
 	stopOnce sync.Once
 }
@@ -151,6 +154,8 @@ func NewWithConfig(ctx context.Context, config *pgxpool.Config, opts ...PoolOpti
 		router:   router,
 		pm:       pm,
 		metadata: metadata,
+
+		defaultQueryExecMode: config.ConnConfig.DefaultQueryExecMode,
 	}
 
 	// Fills the pool with the nodes of the first topology snapshot.
@@ -286,6 +291,48 @@ func (p *Client) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comm
 	conn := p.router.nextConnection()
 	if conn == nil {
 		return pgconn.CommandTag{}, ErrNoConnections
+	}
+	tag, err := conn.Exec(ctx, sql, args...)
+	p.onQueryError(sql, err)
+
+	return tag, err
+}
+
+// ExecShardAware executes a parameterized single-row INSERT, using cached Picodata
+// query metadata to route to the bucket's master. It uses ordinary balancing
+// when a target pool cannot be selected.
+func (p *Client) ExecShardAware(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if p.defaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		return p.Exec(ctx, sql, args...)
+	}
+
+	// pgx processes query options only before the first positional argument.
+	if len(args) > 0 {
+		switch args[0].(type) {
+		case pgx.QueryExecMode, pgx.QueryResultFormats, pgx.QueryResultFormatsByOID, pgx.QueryRewriter:
+			return p.Exec(ctx, sql, args...)
+		}
+	}
+
+	metadata, ok := p.metadata.Get(sql)
+	if !ok || metadata.Tier == nil {
+		return p.Exec(ctx, sql, args...)
+	}
+
+	tier := *metadata.Tier
+	bucketCount, ok := p.router.bucketCount(tier)
+	if !ok {
+		return p.Exec(ctx, sql, args...)
+	}
+
+	bucketID, err := bucket.NewBucket(metadata.DKMeta, args).CalculateID(bucketCount)
+	if err != nil {
+		return p.Exec(ctx, sql, args...)
+	}
+
+	conn := p.router.connectionByBucket(tier, bucketID)
+	if conn == nil {
+		return p.Exec(ctx, sql, args...)
 	}
 	tag, err := conn.Exec(ctx, sql, args...)
 	p.onQueryError(sql, err)

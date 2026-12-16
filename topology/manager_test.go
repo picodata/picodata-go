@@ -60,6 +60,9 @@ func TestTopologyManager_SnapshotIsDetachedFromTheSource(t *testing.T) {
 	}
 }
 
+// TestTopologyManager_ListenersShareImmutableSnapshot gives two listeners the
+// same snapshot, then mutates detached data and publishes an update. Neither
+// operation may change the snapshot the listeners already hold.
 func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	report := &ClusterTopology{
 		Version: 1,
@@ -112,9 +115,10 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	replicaset, ok := first.Replicaset("rs-1")
 	assert.True(t, ok)
 	assert.Equal(t, report.Replicasets["rs-1"], replicaset)
-	count, ok := first.BucketCount("default")
-	assert.True(t, ok)
-	assert.Equal(t, uint64(3000), count)
+	counts := first.BucketCounts()
+	assert.Equal(t, report.BucketCounts, counts)
+	counts["default"] = 0
+	assert.Equal(t, report.BucketCounts, first.BucketCounts())
 	ranges, ok := first.BucketRanges("default")
 	require.True(t, ok)
 	require.Equal(t, report.BucketRanges["default"], ranges)
@@ -127,8 +131,7 @@ func TestTopologyManager_ListenersShareImmutableSnapshot(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = first.Replicaset("missing")
 	assert.False(t, ok)
-	_, ok = first.BucketCount("missing")
-	assert.False(t, ok)
+	assert.NotContains(t, first.BucketCounts(), "missing")
 	ranges, ok = first.BucketRanges("missing")
 	assert.False(t, ok)
 	assert.Nil(t, ranges)

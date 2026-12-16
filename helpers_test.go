@@ -3,6 +3,7 @@ package picodata
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"slices"
 	"testing"
 
@@ -93,9 +94,8 @@ func (s testSnapshot) Replicaset(id string) (tpm.ReplicasetInfo, bool) {
 	return replicaset, ok
 }
 
-func (s testSnapshot) BucketCount(tier string) (uint64, bool) {
-	count, ok := s.BucketCounts[tier]
-	return count, ok
+func (s testSnapshot) BucketCounts() map[string]uint64 {
+	return maps.Clone(s.ClusterTopology.BucketCounts)
 }
 
 func (s testSnapshot) BucketRanges(tier string) ([]tpm.BucketRange, bool) {

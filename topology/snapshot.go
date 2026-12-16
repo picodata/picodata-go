@@ -1,6 +1,9 @@
 package topology
 
-import "slices"
+import (
+	"maps"
+	"slices"
+)
 
 // clusterSnapshot owns the topology maps. They are never modified after publication.
 type clusterSnapshot struct {
@@ -31,9 +34,8 @@ func (s *clusterSnapshot) Replicaset(id string) (ReplicasetInfo, bool) {
 	return replicaset, ok
 }
 
-func (s *clusterSnapshot) BucketCount(tier string) (uint64, bool) {
-	count, ok := s.topology.BucketCounts[tier]
-	return count, ok
+func (s *clusterSnapshot) BucketCounts() map[string]uint64 {
+	return maps.Clone(s.topology.BucketCounts)
 }
 
 func (s *clusterSnapshot) BucketRanges(tier string) ([]BucketRange, bool) {
