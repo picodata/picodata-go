@@ -24,9 +24,10 @@ const TopologyPollTimeout = 5000 * time.Millisecond
 // Client routes queries across the cluster, holding one [pgxpool.Pool] per
 // Picodata instance and following the topology as instances come and go.
 type Client struct {
-	tpm    *topology.Manager
-	router *router
-	pm     *poolManager
+	tpm      *topology.Manager
+	router   *router
+	pm       *poolManager
+	metadata *queryMetadataCache
 
 	stopOnce sync.Once
 }
@@ -104,10 +105,17 @@ func NewWithConfig(ctx context.Context, config *pgxpool.Config, opts ...PoolOpti
 		poolOpts.bootstrapHosts = append(poolOpts.bootstrapHosts, primaryAddr)
 	}
 
-	poolManagerOpts := []poolManagerOption{withPoolManagerLogger(logger)}
+	metadata := newQueryMetadataCache(defaultQueryMetadataCapacity)
+	poolManagerOpts := []poolManagerOption{
+		withPoolManagerLogger(logger),
+		withMetadataHandler(func(_ *pgconn.PgConn, notice *pgconn.Notice) {
+			metadata.onMetadataNotice(notice)
+		}),
+	}
 	if forbidden := filter.NewForbiddenTiers(poolOpts.forbiddenTiers); forbidden != nil {
 		poolManagerOpts = append(poolManagerOpts, withPoolManagerFilters(forbidden))
 	}
+
 	pm := newPoolManager(config, poolOpts.maxConnsPerInstance, poolManagerOpts...)
 
 	routerOpts := []routerOption{withRouterLogger(logger)}
@@ -138,6 +146,13 @@ func NewWithConfig(ctx context.Context, config *pgxpool.Config, opts ...PoolOpti
 		return nil, fmt.Errorf("topology manager init error: %w", err)
 	}
 
+	client := &Client{
+		tpm:      topologyManager,
+		router:   router,
+		pm:       pm,
+		metadata: metadata,
+	}
+
 	// Fills the pool with the nodes of the first topology snapshot.
 	topologyManager.AddListener(router)
 
@@ -164,7 +179,13 @@ func NewWithConfig(ctx context.Context, config *pgxpool.Config, opts ...PoolOpti
 		return nil, errors.New("no online nodes available after applying filters")
 	}
 
-	return &Client{pm: pm, router: router, tpm: topologyManager}, nil
+	return client, nil
+}
+
+func (p *Client) onQueryError(sql string, err error) {
+	if isStmtInvalidatedError(err) {
+		p.metadata.Evict(sql)
+	}
 }
 
 // Config returns a copy of config that was used to initialize this pool.
@@ -201,7 +222,7 @@ func (p *Client) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, 
 		return nil, ErrNoConnections
 	}
 	rows, err := conn.Query(ctx, sql, args...)
-	p.router.onQueryError(sql, err)
+	p.onQueryError(sql, err)
 
 	return rows, err
 }
@@ -267,7 +288,7 @@ func (p *Client) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comm
 		return pgconn.CommandTag{}, ErrNoConnections
 	}
 	tag, err := conn.Exec(ctx, sql, args...)
-	p.router.onQueryError(sql, err)
+	p.onQueryError(sql, err)
 
 	return tag, err
 }

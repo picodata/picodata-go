@@ -88,7 +88,7 @@ func newQueryMetadataCache(capacity int) *queryMetadataCache {
 	}
 }
 
-// onMetadataNotice can be bound to a connection without retaining the router.
+// onMetadataNotice can be bound to a connection without retaining the client.
 func (c *queryMetadataCache) onMetadataNotice(notice *pgconn.Notice) {
 	if metadata, ok := parseQueryMetadataNotice(notice.Message); ok {
 		c.Set(metadata)

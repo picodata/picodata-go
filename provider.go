@@ -12,6 +12,8 @@ import (
 	"git.picodata.io/core/drivers/picodata-go/internal/filter"
 	tpm "git.picodata.io/core/drivers/picodata-go/topology"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -52,6 +54,46 @@ func withPoolManagerLogger(l *slog.Logger) poolManagerOption {
 func withPoolManagerFilters(filters ...filter.Filter) poolManagerOption {
 	return func(pm *poolManager) {
 		pm.filters = append(pm.filters, filters...)
+	}
+}
+
+func withMetadataHandler(handler pgconn.NoticeHandler) poolManagerOption {
+	return func(pm *poolManager) {
+		configure := func(config *pgx.ConnConfig) {
+			if config.RuntimeParams == nil {
+				config.RuntimeParams = make(map[string]string)
+			}
+
+			// Ask Picodata to send query metadata in a NOTICE when it parses a query.
+			config.RuntimeParams["pico_query_metadata"] = "true"
+
+			// Ask Picodata to return SQLSTATE 42999 when a schema change invalidates
+			// a prepared statement, so the driver can evict the query's metadata.
+			config.RuntimeParams["pico_stmt_invalidation"] = "true"
+
+			onNotice := config.OnNotice
+			config.OnNotice = handler
+			if onNotice != nil {
+				config.OnNotice = func(conn *pgconn.PgConn, notice *pgconn.Notice) {
+					handler(conn, notice)
+					onNotice(conn, notice)
+				}
+			}
+		}
+
+		// The user's hook can change runtime parameters and OnNotice on the
+		// per-connection config, so apply metadata configuration after it runs.
+		if beforeConnect := pm.config.BeforeConnect; beforeConnect != nil {
+			pm.config.BeforeConnect = func(ctx context.Context, config *pgx.ConnConfig) error {
+				if err := beforeConnect(ctx, config); err != nil {
+					return err
+				}
+				configure(config)
+				return nil
+			}
+		} else {
+			configure(pm.config.ConnConfig)
+		}
 	}
 }
 
