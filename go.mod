@@ -1,4 +1,4 @@
-module git.picodata.io/core/drivers/picodata-go
+module git.picodata.io/core/drivers/picodata-go/v2
 
 go 1.24.0
 

@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"git.picodata.io/core/drivers/picodata-go/topology"
+	"git.picodata.io/core/drivers/picodata-go/v2/topology"
 	"github.com/jackc/pgx/v5"
 )
 

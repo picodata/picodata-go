@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"git.picodata.io/core/drivers/picodata-go/topology"
+	"git.picodata.io/core/drivers/picodata-go/v2/topology"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"

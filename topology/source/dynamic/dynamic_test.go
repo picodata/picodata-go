@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"git.picodata.io/core/drivers/picodata-go/internal/testenv"
-	"git.picodata.io/core/drivers/picodata-go/topology"
-	"git.picodata.io/core/drivers/picodata-go/topology/source/dynamic"
+	"git.picodata.io/core/drivers/picodata-go/v2/internal/testenv"
+	"git.picodata.io/core/drivers/picodata-go/v2/topology"
+	"git.picodata.io/core/drivers/picodata-go/v2/topology/source/dynamic"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"

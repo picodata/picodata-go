@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"git.picodata.io/core/drivers/picodata-go/bucket"
+	"git.picodata.io/core/drivers/picodata-go/v2/bucket"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

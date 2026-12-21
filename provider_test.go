@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"git.picodata.io/core/drivers/picodata-go/internal/filter"
-	"git.picodata.io/core/drivers/picodata-go/internal/testenv"
-	tpm "git.picodata.io/core/drivers/picodata-go/topology"
+	"git.picodata.io/core/drivers/picodata-go/v2/internal/filter"
+	"git.picodata.io/core/drivers/picodata-go/v2/internal/testenv"
+	tpm "git.picodata.io/core/drivers/picodata-go/v2/topology"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

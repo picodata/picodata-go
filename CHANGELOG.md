@@ -5,6 +5,8 @@ This release introduces shard-aware routing through
 
 ### ⚠ BREAKING CHANGES
 
+- The Go module path is now with `/v2` suffix.
+
 - `Pool` has been replaced by `Client`. Both `New` and
   `NewWithConfig` now return `*Client`.
 

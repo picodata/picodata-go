@@ -18,16 +18,21 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 
-	picogo "git.picodata.io/core/drivers/picodata-go"
-	logger "git.picodata.io/core/drivers/picodata-go/logger"
-	strats "git.picodata.io/core/drivers/picodata-go/strategies"
+	picogo "git.picodata.io/core/drivers/picodata-go/v2"
+	strats "git.picodata.io/core/drivers/picodata-go/v2/strategies"
 )
 
 func main() {
+	opts := &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, opts))
+
 	// export PICODATA_CONNECTION_URL=postgres://username:password@host:port
-	pool, err := picogo.New(context.Background(), os.Getenv("PICODATA_CONNECTION_URL"),  picogo.WithBalanceStrategy(strats.NewRoundRobinStrategy()), picogo.WithLogLevel(logger.LevelError))
+	pool, err := picogo.New(context.Background(), os.Getenv("PICODATA_CONNECTION_URL"), picogo.WithBalanceStrategy(strats.NewRoundRobinStrategy()), picogo.WithLogger(logger))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Unable to connect to database: %v\n", err)
 		os.Exit(1)
@@ -55,19 +60,15 @@ func main() {
 }
 ```
 
-picodata-go Pool class follows and provides the same API as pgx/v5/pgxpool. Also, Pool's New() and NewWithConfig() methods receive optional arguments - functional options,
-that can modify default settings. You can check them out in [pool_opts.go](./pool_opts.go) file:
+picodata-go Client follows and provides the same API as pgx/v5/pgxpool. Also, New() and NewWithConfig() receive optional arguments - functional options,
+that can modify default settings. You can check them out in [client_opts.go](./client_opts.go) file:
 
 ```go
 func WithBalanceStrategy(strategy strategies.BalanceStrategy) PoolOption {
 	...
 }
 
-func WithLogger(customLogger logger.Logger) PoolOption {
-	...
-}
-
-func WithLogLevel(level logger.LogLevel) PoolOption {
+func WithLogger(customLogger *slog.Logger) PoolOption {
 	...
 }
 ```

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"git.picodata.io/core/drivers/picodata-go/bucket"
-	"git.picodata.io/core/drivers/picodata-go/internal/testenv"
+	"git.picodata.io/core/drivers/picodata-go/v2/bucket"
+	"git.picodata.io/core/drivers/picodata-go/v2/internal/testenv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"

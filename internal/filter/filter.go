@@ -1,6 +1,6 @@
 package filter
 
-import "git.picodata.io/core/drivers/picodata-go/topology"
+import "git.picodata.io/core/drivers/picodata-go/v2/topology"
 
 // Filter decides whether a node may be used for user connection pools.
 //

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sync"
 
-	"git.picodata.io/core/drivers/picodata-go/bucket"
+	"git.picodata.io/core/drivers/picodata-go/v2/bucket"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )

@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	picogo "git.picodata.io/core/drivers/picodata-go"
-	strats "git.picodata.io/core/drivers/picodata-go/strategies"
+	picogo "git.picodata.io/core/drivers/picodata-go/v2"
+	strats "git.picodata.io/core/drivers/picodata-go/v2/strategies"
 )
 
 const (

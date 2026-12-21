@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"git.picodata.io/core/drivers/picodata-go/topology"
+	"git.picodata.io/core/drivers/picodata-go/v2/topology"
 )
 
 // Source implements TopologySource using a fixed, pre-defined set of nodes.

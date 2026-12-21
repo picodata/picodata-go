@@ -3,7 +3,7 @@ package filter
 import (
 	"testing"
 
-	tpm "git.picodata.io/core/drivers/picodata-go/topology"
+	tpm "git.picodata.io/core/drivers/picodata-go/v2/topology"
 	"github.com/stretchr/testify/assert"
 )
 
