@@ -12,10 +12,6 @@ default:
   tags:
     - docker-k8s
 
-stages:
-  - lint
-  - test
-
 lint:
   stage: lint
   script:
@@ -66,3 +62,26 @@ test:
   # directly instead of bringing up its own compose environment.
   script:
     - make test-all
+
+publish-release:
+  stage: publish
+  image: registry.gitlab.com/gitlab-org/cli:v1.58.0
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  script:
+    - |
+      awk -v version="$CI_COMMIT_TAG" '
+        /^## \[v[0-9]+\.[0-9]+\.[0-9]+\]/ {
+          if (found) exit
+          found = ($2 == "[" version "]")
+        }
+        found { print }
+        END { if (!found) exit 1 }
+      ' CHANGELOG.md > release-notes.md || {
+        echo "Missing changelog section for $CI_COMMIT_TAG" >&2
+        exit 1
+      }
+  release:
+    tag_name: '$CI_COMMIT_TAG'
+    name: '$CI_COMMIT_TAG'
+    description: 'release-notes.md'

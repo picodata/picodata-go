@@ -1,4 +1,4 @@
-.PHONY: lint fmt test test-all test-unit test-mutation clean all run-env stop-env wait-env image push_image
+.PHONY: lint fmt test test-all test-unit test-mutation clean all run-env stop-env wait-env image push_image changelog
 
 COMPOSE = docker compose -f build/docker-compose.yml
 RUNNER_IMAGE = docker-picodata.binary.picodata.io/picodata-go/go-runner:0.1.1
@@ -59,3 +59,12 @@ image:
 
 push_image: image
 	docker push $(RUNNER_IMAGE)
+
+# Usage: make changelog VERSION=vX.Y.Z
+changelog:
+	@printf '%s\n' "$(VERSION)" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$' || \
+		{ echo "Usage: make changelog VERSION=vX.Y.Z"; exit 1; }
+	@if grep -Fq "## [$(VERSION)] -" CHANGELOG.md; then \
+		echo "Changelog for $(VERSION) already exists"; exit 1; \
+	fi
+	git-cliff --config cliff.toml --unreleased --tag "$(VERSION)" --prepend CHANGELOG.md
