@@ -1,3 +1,10 @@
+
+## [v2.0.1] - 22.12.2026
+
+### Features
+
+- [[GL-65](https://git.picodata.io/core/drivers/picodata-go/-/issues/65)] feat: add debug logging for query routing. 
+
 ## [v2.0.0] - 21.12.2026
 
 This release introduces shard-aware routing through
