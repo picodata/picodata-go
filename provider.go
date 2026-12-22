@@ -135,19 +135,30 @@ func (pm *poolManager) pick(selector uint64) *pgxpool.Pool {
 	index := selector
 	index %= uint64(size)
 
-	return pools[index].pool
+	inst := pools[index]
+	pm.logger.LogAttrs(context.Background(), slog.LevelDebug, "pool selected",
+		slog.String("address", inst.addr),
+		slog.String("routing", "balanced"),
+	)
+
+	return inst.pool
 }
 
 func (pm *poolManager) getByBucket(tier string, bucketID uint64) *pgxpool.Pool {
 	for _, inst := range *pm.instances.Load() {
 		for _, bucketRange := range inst.bucketRanges[tier] {
 			if bucketID >= bucketRange.Start && bucketID <= bucketRange.End {
+				pm.logger.LogAttrs(context.Background(), slog.LevelDebug, "pool selected",
+					slog.String("address", inst.addr),
+					slog.String("routing", "shard_aware"),
+					slog.String("tier", tier),
+					slog.Uint64("bucket_id", bucketID),
+				)
+
 				return inst.pool
 			}
 		}
 	}
-
-	pm.logger.Debug("no master pool for bucket", "tier", tier, "bucket_id", bucketID)
 
 	return nil
 }

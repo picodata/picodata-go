@@ -303,6 +303,7 @@ func (p *Client) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comm
 // when a target pool cannot be selected.
 func (p *Client) ExecShardAware(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if p.defaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback", "reason", "unsupported_exec_mode")
 		return p.Exec(ctx, sql, args...)
 	}
 
@@ -310,28 +311,44 @@ func (p *Client) ExecShardAware(ctx context.Context, sql string, args ...any) (p
 	if len(args) > 0 {
 		switch args[0].(type) {
 		case pgx.QueryExecMode, pgx.QueryResultFormats, pgx.QueryResultFormatsByOID, pgx.QueryRewriter:
+			p.router.logger.DebugContext(ctx, "shard-aware routing fallback", "reason", "unsupported_query_option")
 			return p.Exec(ctx, sql, args...)
 		}
 	}
 
 	metadata, ok := p.metadata.Get(sql)
-	if !ok || metadata.Tier == nil {
+	if !ok {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback", "reason", "metadata_cache_miss")
+		return p.Exec(ctx, sql, args...)
+	}
+	if metadata.Tier == nil {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback", "reason", "not_routable")
 		return p.Exec(ctx, sql, args...)
 	}
 
 	tier := *metadata.Tier
 	bucketCount, ok := p.router.bucketCount(tier)
 	if !ok {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback",
+			"reason", "unknown_tier",
+			"tier", tier,
+		)
 		return p.Exec(ctx, sql, args...)
 	}
 
 	bucketID, err := bucket.NewBucket(metadata.DKMeta, args).CalculateID(bucketCount)
 	if err != nil {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback", "reason", "bucket_id_calculation_failed")
 		return p.Exec(ctx, sql, args...)
 	}
 
 	conn := p.router.connectionByBucket(tier, bucketID)
 	if conn == nil {
+		p.router.logger.DebugContext(ctx, "shard-aware routing fallback",
+			"reason", "no_master_pool",
+			"tier", tier,
+			"bucket_id", bucketID,
+		)
 		return p.Exec(ctx, sql, args...)
 	}
 	tag, err := conn.Exec(ctx, sql, args...)
